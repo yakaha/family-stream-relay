@@ -18,6 +18,7 @@ Vérificateur Vidéo Xtream (prioritaire) & MAC Portal, et Purge Auto
    vers Firestore `settings/bot_scan_report` pour la sélection dans l'Admin Web.
 """
 
+import asyncio
 import hashlib
 import html as html_module
 import json
@@ -30,6 +31,17 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import requests
 import urllib3
+
+try:
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon.tl.types import MessageEntityTextUrl
+    TELETHON_AVAILABLE = True
+except Exception:
+    TelegramClient = None
+    StringSession = None
+    MessageEntityTextUrl = None
+    TELETHON_AVAILABLE = False
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 if hasattr(sys.stdout, "reconfigure"):
@@ -53,10 +65,18 @@ STREAM_TIMEOUT = 7.0
 TELEGRAM_HTTP_TIMEOUT = 8.0
 SITE_HTTP_TIMEOUT = 10.0
 TELEGRAM_MAX_PAGES = 3
+TELEGRAM_TELETHON_MESSAGES = int(os.environ.get("TELEGRAM_TELETHON_MESSAGES", "80") or "80")
+TELEGRAM_MAX_FILES_PER_SOURCE = int(os.environ.get("TELEGRAM_MAX_FILES_PER_SOURCE", "10") or "10")
+TELEGRAM_MAX_FILE_BYTES = 4 * 1024 * 1024  # 4 Mo max par fichier .m3u/.txt Telegram
+TELEGRAM_FILE_TIMEOUT = 15.0
+TELEGRAM_API_ID = int(os.environ.get("TELEGRAM_API_ID", "").strip() or "39352626")
+TELEGRAM_API_HASH = os.environ.get("TELEGRAM_API_HASH", "").strip() or "938a87cb1245b0a95c1d85827082fecc"
+TELEGRAM_SESSION = os.environ.get("TELEGRAM_SESSION", "").strip()
 MAX_PER_DOMAIN = 2
 MAX_REPORT_ITEMS = 220
 
 DEFAULT_TELEGRAM_SOURCES = [
+    "https://t.me/s/indexiptv",
     "https://t.me/s/Xtream_Iptv_Code",
     "https://t.me/s/VORTEXIPTVSUITE",
     "https://t.me/s/xtream_code_iptv",
@@ -207,6 +227,19 @@ def extract_mixed_from_text(content: str, source_label: str = "") -> dict:
         cred = parse_get_php_url(raw_url)
         if cred:
             _add_xtream(cred["host"], cred["username"], cred["password"])
+
+    # 1b. URLs de flux Xtream issues des fichiers .m3u / .m3u8
+    #     (/live|movie|series|timeshift/USER/PASS/12345.ts ou /USER/PASS/12345[.ts|.m3u8])
+    reserved_segments = {"live", "movie", "series", "timeshift", "get.php", "player_api.php", "xmltv.php"}
+    for m_xt in re.finditer(
+        r'(https?://[A-Za-z0-9.\-]+(?::\d+)?)/(?:(?:live|movie|series|timeshift)/)?'
+        r'([A-Za-z0-9_.\-@]+)/([A-Za-z0-9_.\-@!#$%*]+)/\d+(?:\.(?:ts|m3u8?|mp4|mkv|avi))?(?=[?#\s"\'<>]|$)',
+        decoded,
+        re.I,
+    ):
+        if m_xt.group(2).lower() in reserved_segments:
+            continue
+        _add_xtream(m_xt.group(1), m_xt.group(2), m_xt.group(3))
 
     # 2. Lignes pipe, triplets ou couples URL + MAC sur la même ligne
     for line in decoded.splitlines():
@@ -402,23 +435,149 @@ def _scrape_telegram_url(base_url: str) -> dict:
     return {"xtream": xtream, "mac": macs}
 
 
-def load_telegram_inputs() -> list[dict]:
+def _extract_telegram_handle(tg_url: str) -> str:
+    s = (tg_url or "").strip()
+    if not s:
+        return ""
+    if s.startswith("@"):
+        handle = s[1:].split("?", 1)[0].split("/", 1)[0].strip()
+        return handle.lower() if re.fullmatch(r"[A-Za-z0-9_]{3,64}", handle) else ""
+    m = re.match(
+        r"^(?:https?://)?(?:www\.)?t\.me/(?:s/)?([A-Za-z0-9_]{3,64})(?:[/?#].*)?$",
+        s,
+        re.I,
+    )
+    if not m:
+        return ""
+    handle = m.group(1)
+    if handle.lower() in {"joinchat", "addlist", "s"}:
+        return ""
+    return handle.lower()
+
+
+async def _scan_telegram_channels_telethon_async(tg_urls: list[str]) -> dict[str, dict]:
+    """Lit les messages texte + pièces jointes (.m3u/.m3u8/.txt) via API Telegram Telethon."""
+    results: dict[str, dict] = {}
+    if not TELETHON_AVAILABLE or not TELEGRAM_SESSION:
+        return results
+
+    client = TelegramClient(StringSession(TELEGRAM_SESSION), TELEGRAM_API_ID, TELEGRAM_API_HASH)
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            print("   ⚠️ Session Telethon invalide ou expirée — repli sur t.me/s/ web public.", flush=True)
+            return results
+
+        for base_url in tg_urls:
+            handle = _extract_telegram_handle(base_url)
+            if not handle:
+                continue
+            xtream = []
+            macs = []
+            seen_x = set()
+            seen_m = set()
+            files_downloaded = 0
+
+            def _merge_tg(bundle: dict):
+                for it in bundle.get("xtream", []):
+                    k = (it["host"].rstrip("/").lower(), it["username"])
+                    if k not in seen_x:
+                        seen_x.add(k)
+                        xtream.append(it)
+                for it in bundle.get("mac", []):
+                    k = (it["url"].rstrip("/").lower(), it["mac"].upper())
+                    if k not in seen_m:
+                        seen_m.add(k)
+                        macs.append(it)
+
+            try:
+                entity = await client.get_entity(handle)
+                async for msg in client.iter_messages(entity, limit=TELEGRAM_TELETHON_MESSAGES):
+                    chunks = []
+                    if getattr(msg, "raw_text", None):
+                        chunks.append(msg.raw_text)
+                    elif getattr(msg, "text", None):
+                        chunks.append(msg.text)
+                    if getattr(msg, "entities", None) and MessageEntityTextUrl is not None:
+                        for ent in msg.entities:
+                            ent_url = getattr(ent, "url", None)
+                            if isinstance(ent_url, str) and ent_url.startswith("http"):
+                                chunks.append(ent_url)
+                    if chunks:
+                        _merge_tg(extract_mixed_from_text("\n".join(chunks), source_label=base_url))
+
+                    if files_downloaded < TELEGRAM_MAX_FILES_PER_SOURCE and getattr(msg, "document", None):
+                        file_obj = getattr(msg, "file", None)
+                        fname = (getattr(file_obj, "name", None) or "").strip()
+                        lower_name = fname.lower()
+                        mime = (getattr(msg.document, "mime_type", None) or "").lower()
+                        is_playlist_doc = (
+                            lower_name.endswith((".m3u", ".m3u8", ".txt"))
+                            or "m3u" in mime
+                            or (mime.startswith("text/") and not lower_name.endswith(".html"))
+                        )
+                        fsize = int(getattr(file_obj, "size", 0) or 0)
+                        if is_playlist_doc and 0 < fsize <= TELEGRAM_MAX_FILE_BYTES:
+                            files_downloaded += 1
+                            try:
+                                raw_bytes = await asyncio.wait_for(
+                                    client.download_media(msg, bytes),
+                                    timeout=TELEGRAM_FILE_TIMEOUT,
+                                )
+                                if raw_bytes:
+                                    doc_text = raw_bytes.decode("utf-8", errors="ignore")
+                                    doc_label = f"{base_url} [{fname or 'playlist'}]"
+                                    _merge_tg(extract_mixed_from_text(doc_text, source_label=doc_label))
+                            except Exception as fe:
+                                print(f"   ⚠️ Telethon fichier {fname} ({handle}): {fe}", flush=True)
+
+                results[base_url] = {"xtream": xtream, "mac": macs, "files": files_downloaded}
+                print(
+                    f"   • Telethon @{handle} → {len(xtream)} Xtream + {len(macs)} MAC "
+                    f"(dont {files_downloaded} fichier(s) .m3u/.txt)",
+                    flush=True,
+                )
+            except Exception as ce:
+                print(f"   ⚠️ Telethon @{handle} échoué ({ce}) — repli HTML t.me/s/", flush=True)
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+    return results
+
+
+def fetch_telegram_via_telethon(tg_urls: list[str]) -> dict[str, dict]:
+    if not tg_urls or not TELETHON_AVAILABLE or not TELEGRAM_SESSION:
+        return {}
+    try:
+        return asyncio.run(_scan_telegram_channels_telethon_async(tg_urls))
+    except Exception as e:
+        print(f"   ⚠️ Telethon indisponible ({e}) — repli sur aperçu HTML t.me/s/", flush=True)
+        return {}
+
+
+def load_telegram_inputs(telethon_cache: dict[str, dict] | None = None) -> list[dict]:
     discovered = []
     seen = set()
-    for base_url in get_telegram_sources():
-        res = _scrape_telegram_url(base_url)
-        cnt = 0
-        for c in res["xtream"]:
+    sources = get_telegram_sources()
+    tg_results = telethon_cache if telethon_cache is not None else fetch_telegram_via_telethon(sources)
+
+    for base_url in sources:
+        if base_url in tg_results:
+            res = tg_results[base_url]
+        else:
+            res = _scrape_telegram_url(base_url)
+            print(f"   • Telegram {base_url} → {len(res['xtream'])} candidat(s) unique(s)", flush=True)
+        for c in res.get("xtream", []):
             k = (c["host"].rstrip("/").lower(), c["username"])
             if k not in seen:
                 seen.add(k)
                 discovered.append(c)
-                cnt += 1
-        print(f"   • Telegram {base_url} → {cnt} candidat(s) unique(s)", flush=True)
     return discovered
 
 
-def load_custom_sites_inputs(custom_sites: list[str]) -> dict:
+def load_custom_sites_inputs(custom_sites: list[str], telethon_cache: dict[str, dict] | None = None) -> dict:
     """Explore les sites Web et liens Telegram personnalisés fournis depuis l'Admin Web."""
     xtream = []
     macs = []
@@ -433,7 +592,10 @@ def load_custom_sites_inputs(custom_sites: list[str]) -> dict:
             norm_tg = _normalize_telegram_source(site)
             if not norm_tg:
                 continue
-            bundle = _scrape_telegram_url(norm_tg)
+            if telethon_cache and norm_tg in telethon_cache:
+                bundle = telethon_cache[norm_tg]
+            else:
+                bundle = _scrape_telegram_url(norm_tg)
         else:
             if not site.startswith(("http://", "https://")):
                 site = "https://" + site
@@ -1144,10 +1306,24 @@ def main():
             _push_x({"host": up.get("host") or up.get("url") or "", "username": up.get("username", ""), "password": up.get("password", ""), "source": "Fichier Admin"})
 
     print("[3/6] Découverte Telegram & Sites Web personnalisés...", flush=True)
-    for c in load_telegram_inputs():
+    all_tg_targets = list(get_telegram_sources())
+    for raw_site in bot_cfg["customSites"]:
+        s = str(raw_site or "").strip()
+        if "t.me/" in s.lower() or s.startswith("@"):
+            norm_s = _normalize_telegram_source(s)
+            if norm_s and norm_s not in all_tg_targets:
+                all_tg_targets.append(norm_s)
+
+    if TELETHON_AVAILABLE and TELEGRAM_SESSION:
+        print(f"   → Telethon actif sur {len(all_tg_targets)} canal/canaux Telegram (texte + fichiers .m3u/.txt)", flush=True)
+    else:
+        print("   → Telethon non configuré (TELEGRAM_SESSION absent) : lecture aperçu HTML t.me/s/ uniquement", flush=True)
+    telethon_cache = fetch_telegram_via_telethon(all_tg_targets)
+
+    for c in load_telegram_inputs(telethon_cache=telethon_cache):
         _push_x(c)
     if bot_cfg["customSites"]:
-        site_res = load_custom_sites_inputs(bot_cfg["customSites"])
+        site_res = load_custom_sites_inputs(bot_cfg["customSites"], telethon_cache=telethon_cache)
         for c in site_res["xtream"]:
             _push_x(c)
         for c in site_res["mac"]:
