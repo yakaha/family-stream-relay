@@ -57,11 +57,11 @@ FIRESTORE_BASE_URL = (
     or "https://firestore.googleapis.com/v1/projects/familysteam-09/databases/(default)/documents"
 )
 
-MAX_WORKERS = 12
+MAX_WORKERS = 36
 MAC_WORKERS = 6
-HTTP_TIMEOUT = 7.0
-STREAMS_TIMEOUT = 12.0
-STREAM_TIMEOUT = 7.0
+HTTP_TIMEOUT = 6.0
+STREAMS_TIMEOUT = 10.0
+STREAM_TIMEOUT = 6.0
 TELEGRAM_HTTP_TIMEOUT = 8.0
 SITE_HTTP_TIMEOUT = 10.0
 TELEGRAM_MAX_PAGES = 3
@@ -724,7 +724,7 @@ def load_firestore_bot_sources() -> dict:
         "customSites": [],
         "uploadedCandidates": [],
         "publishMode": "auto",
-        "scanPriority": "xtream_first",
+        "scanPriority": "xtream_only",
     }
     try:
         r = requests.get(f"{FIRESTORE_BASE_URL}/settings/bot_sources", timeout=8.0)
@@ -736,7 +736,7 @@ def load_firestore_bot_sources() -> dict:
             "customSites": decoded.get("customSites") if isinstance(decoded.get("customSites"), list) else [],
             "uploadedCandidates": decoded.get("uploadedCandidates") if isinstance(decoded.get("uploadedCandidates"), list) else [],
             "publishMode": str(decoded.get("publishMode") or "auto").lower(),
-            "scanPriority": str(decoded.get("scanPriority") or "xtream_first").lower(),
+            "scanPriority": str(decoded.get("scanPriority") or "xtream_only").lower(),
         }
     except Exception as e:
         print(f"   ⚠️ Firestore bot_sources indisponible ({e}) — mode par défaut conservé.", flush=True)
@@ -878,6 +878,10 @@ def certify_xtream_with_reason(server: dict) -> tuple[dict | None, str]:
                 last_auth_err = "Réponse non-Xtream"
             except requests.exceptions.Timeout:
                 last_auth_err = "Timeout API"
+                break
+            except requests.exceptions.ConnectionError as e:
+                last_auth_err = type(e).__name__
+                break
             except Exception as e:
                 last_auth_err = type(e).__name__
 
@@ -1291,7 +1295,7 @@ def main():
     print("[2/6] Chargement config Admin Firestore & sources autorisées...", flush=True)
     bot_cfg = load_firestore_bot_sources()
     publish_mode = bot_cfg["publishMode"] if bot_cfg["publishMode"] in ("auto", "manual") else "auto"
-    scan_priority = bot_cfg["scanPriority"] if bot_cfg["scanPriority"] in ("xtream_first", "xtream_only", "all") else "xtream_first"
+    scan_priority = bot_cfg["scanPriority"] if bot_cfg["scanPriority"] in ("xtream_first", "xtream_only", "all") else "xtream_only"
     print(f"   → Mode publication : {publish_mode} | Priorité : {scan_priority} | Sites: {len(bot_cfg['customSites'])} | Fichiers/extraits: {len(bot_cfg['uploadedCandidates'])}", flush=True)
 
     for c in load_authorized_inputs():
@@ -1302,7 +1306,8 @@ def main():
             continue
         kind = str(up.get("kind") or "").lower()
         if kind == "mac":
-            _push_m({"url": up.get("url", ""), "mac": up.get("mac", ""), "expiration": up.get("expiration", ""), "source": "Fichier Admin"})
+            if scan_priority != "xtream_only":
+                _push_m({"url": up.get("url", ""), "mac": up.get("mac", ""), "expiration": up.get("expiration", ""), "source": "Fichier Admin"})
         else:
             _push_x({"host": up.get("host") or up.get("url") or "", "username": up.get("username", ""), "password": up.get("password", ""), "source": "Fichier Admin"})
 
@@ -1327,8 +1332,9 @@ def main():
         site_res = load_custom_sites_inputs(bot_cfg["customSites"], telethon_cache=telethon_cache)
         for c in site_res["xtream"]:
             _push_x(c)
-        for c in site_res["mac"]:
-            _push_m(c)
+        if scan_priority != "xtream_only":
+            for c in site_res["mac"]:
+                _push_m(c)
 
     print(f"   → Total candidats à vérifier : {len(xtream_pool)} Xtream (prioritaire) + {len(mac_pool)} MAC Portal", flush=True)
 
@@ -1477,7 +1483,12 @@ def main():
                     "source": m.get("source") or "Bot",
                 })
     else:
-        print("[5/6] Vérification MAC Portals ignorée (priorité Xtream seul ou 0 candidat MAC).", flush=True)
+        msg_mac = (
+            "[5/6] Vérification MAC Portals désactivée (mode Xtream uniquement — MAC réservés à Firebase)."
+            if scan_priority == "xtream_only"
+            else "[5/6] Vérification MAC Portals ignorée (0 candidat MAC)."
+        )
+        print(msg_mac, flush=True)
 
     # Priorité Xtream OK -> MAC OK -> Xtream KO -> MAC KO
     all_report_items = xtream_report_items + mac_report_items
