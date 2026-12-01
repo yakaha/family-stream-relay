@@ -77,9 +77,10 @@ MAX_REPORT_ITEMS = 220
 
 DEFAULT_TELEGRAM_SOURCES = [
     "https://t.me/s/indexiptv",
+    "https://t.me/s/yogaiptv",
+    "https://t.me/s/iptvxtr",
     "https://t.me/s/Xtream_Iptv_Code",
     "https://t.me/s/VORTEXIPTVSUITE",
-    "https://t.me/s/xtream_code_iptv",
     "https://t.me/s/FreeIPTVxtream",
 ]
 
