@@ -4,7 +4,14 @@ on:
   schedule:
     # S'exécute automatiquement toutes les 6 heures (à 00:00, 06:00, 12:00, 18:00 UTC)
     - cron: '0 */6 * * *'
+    # Exécution quotidienne supplémentaire à 16:00 UTC (17h00 heure d'hiver UTC+1)
+    - cron: '0 16 * * *'
   workflow_dispatch: # Permet de lancer manuellement le scan et la purge en 1 clic sur GitHub
+
+# Empêche 2 runs simultanés
+concurrency:
+  group: bot-scanner
+  cancel-in-progress: false
 
 permissions:
   contents: write
